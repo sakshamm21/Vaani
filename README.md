@@ -462,6 +462,7 @@ text-insertion status; include it in bug reports.
 | Nothing happens on the key | Check `vaani status`. Another app may use the key; pick another under **General**. On Wayland, see [Platform support](#platform-support). |
 | Text not inserted in one app | It is on the clipboard and in History; press Ctrl+V. Please open an issue naming the app, with `vaani doctor` output. |
 | Poor or empty transcription | Pick the right microphone under **General**; lower the input volume if it clips; for other languages, use Whisper with the language set. |
+| Short phrases come out in another language | With the language on **Auto**, Whisper guesses it from the audio. Vaani checks a guess on clips under 8 s against English and the languages your system is set up for (display language, region, keyboards, and Hindi when the Hindi script is Latin), and transcribes again in those. For a language Vaani doesn't infer, pick it under **Speech Model**. |
 | First dictation is slow | The model takes 3 to 6 s to load at start; dictations made meanwhile wait for it. |
 | No tray icon | The desktop needs a StatusNotifierItem host; on GNOME, the AppIndicator extension. On Windows, look under the taskbar's **^** overflow arrow. Use `vaani settings` meanwhile. |
 

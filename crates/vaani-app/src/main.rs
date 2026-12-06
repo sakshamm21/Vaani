@@ -15,6 +15,7 @@ mod dbus;
 mod doctor;
 mod ipc;
 mod keys;
+mod locale;
 mod logging;
 mod media;
 mod models_cmd;

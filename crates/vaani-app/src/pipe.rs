@@ -44,6 +44,14 @@ pub fn not_running(e: &anyhow::Error) -> bool {
 
 /// Whether another instance is running (for `vaani doctor`).
 pub fn running() -> bool {
+    // tokio's pipe client registers with a runtime's reactor, even just to open the pipe.
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    else {
+        return false;
+    };
+    let _inside = rt.enter();
     match ClientOptions::new().open(name()) {
         Ok(_) => true,
         Err(e) => e.raw_os_error() == Some(PIPE_BUSY),

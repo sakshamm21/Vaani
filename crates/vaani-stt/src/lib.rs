@@ -42,6 +42,9 @@ pub trait SttEngine: Send {
     /// What was said just before this audio (an earlier piece of the same dictation, or the
     /// last dictation). Engines that take a prompt use it to stay consistent; empty clears it.
     fn set_context(&mut self, _text: &str) {}
+    /// The languages the user speaks (codes such as "en" and "hi"), for engines that detect
+    /// the language themselves: a guess outside them on a short clip is checked again.
+    fn set_spoken(&mut self, _languages: &[String]) {}
     /// Called when a recording starts, so the engine can get ready while the user speaks
     /// (a cloud engine opens its connection then, instead of after the key is released).
     fn warm(&mut self) {}

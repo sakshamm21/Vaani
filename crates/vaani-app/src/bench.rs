@@ -209,6 +209,7 @@ fn engine(
 /// and each piece told what came before it.
 fn transcribe(engine: &mut dyn SttEngine, samples: &[f32], config: &Config) -> Result<String> {
     engine.set_vocabulary(&crate::controller::dictionary_words(config));
+    engine.set_spoken(&crate::locale::spoken(config));
     let mut context = String::new();
     let mut texts = Vec::new();
     for piece in crate::controller::split_pieces(samples, crate::controller::piece_limit(config)) {

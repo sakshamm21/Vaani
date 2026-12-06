@@ -262,6 +262,8 @@ pub struct Shared {
     pub hands_free: AtomicBool,
     /// Last finished dictation, for the overlay's brief "done" flash.
     pub last_text: Mutex<Option<(Instant, String)>>,
+    /// When a dictation last ended with nothing to type, for the overlay's brief notice.
+    pub missed: Mutex<Option<Instant>>,
     /// Live preview of the words being spoken (empty when there is none).
     pub preview: Mutex<String>,
     pub config: Mutex<Config>,
@@ -323,6 +325,7 @@ pub fn new_shared(config: &Config) -> Arc<Shared> {
         recording_since: Mutex::new(None),
         hands_free: AtomicBool::new(false),
         last_text: Mutex::new(None),
+        missed: Mutex::new(None),
         preview: Mutex::new(String::new()),
         config: Mutex::new(config.clone()),
     })
@@ -627,11 +630,13 @@ impl Controller {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let engine = self.engine.clone();
         let language = self.config.general.language.clone();
+        let spoken = crate::locale::spoken(&self.config);
         let _ = thread::Builder::new().name("early".into()).spawn(move || {
             let r = match engine.lock() {
                 Ok(mut slot) => match slot.as_mut() {
                     Some(e) => {
                         e.set_vocabulary(&vocabulary);
+                        e.set_spoken(&spoken);
                         e.set_context(&context);
                         e.transcribe(&piece, &language)
                             .map(|t| t.text)
@@ -1557,6 +1562,7 @@ impl Job {
                 return;
             };
             engine.set_vocabulary(&self.vocabulary());
+            engine.set_spoken(&crate::locale::spoken(&self.config));
             let mut context = self.context(&done);
             let language = &self.config.general.language;
             // Whisper and Moonshine get the audio in pieces they can read whole.
@@ -1609,6 +1615,16 @@ impl Job {
         self.finish(raw, engine_name, audio_ms, voiced, released);
     }
 
+    /// A dictation that ends with nothing to type: say so on the pill, so a word that wasn't
+    /// heard doesn't look like a dictation that went missing.
+    fn missed(&self, why: &str) {
+        tracing::info!("nothing to type: {why}");
+        if let Ok(mut m) = self.shared.missed.lock() {
+            *m = Some(Instant::now());
+        }
+        crate::ui::wake();
+    }
+
     /// Everything after transcription: commands, clean-up, history and typing.
     fn finish(
         &self,
@@ -1620,7 +1636,7 @@ impl Job {
     ) {
         // "Yeah." or "You" from a breath or a short noise, not from someone speaking.
         if voiced_ms < PHANTOM_VOICED_MS && vaani_text::is_phantom(&raw) {
-            tracing::debug!(voiced_ms, "short noise read as a word; ignored");
+            self.missed(&format!("only {voiced_ms} ms of speech, read as {raw:?}"));
             return;
         }
         // "Scratch that": remove the previous dictation instead of typing anything.
@@ -1662,7 +1678,7 @@ impl Job {
                 .collect(),
         };
         let Some(mut text) = vaani_text::clean(&raw, &rules) else {
-            tracing::debug!("nothing to insert");
+            self.missed(&format!("the engine heard {raw:?}"));
             return;
         };
         if self.command {
