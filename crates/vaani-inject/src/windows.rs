@@ -23,6 +23,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, SetLastError,
     WIN32_ERROR, WPARAM,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -33,7 +34,8 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -48,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::{InjectError, Mode, Outcome, is_terminal};
+use crate::{InjectError, Mode, Outcome, is_browser, is_terminal};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
@@ -381,7 +383,20 @@ impl Service {
     fn handle(&self, cmd: Cmd) {
         match cmd {
             Cmd::Insert(text, mode, reply) => {
-                let _ = reply.send(self.insert(&text, mode));
+                let (result, saved) = self.insert(&text, mode);
+                // Report as soon as the app has the text, so the pill shows it at once; the
+                // user's clipboard goes back right after, before the next command runs.
+                let _ = reply.send(result);
+                if let Some(saved) = saved {
+                    // Some apps read the clipboard more than once (text, then other formats)
+                    // within a few milliseconds of the paste.
+                    self.pump_for(Duration::from_millis(150));
+                    if !lost() {
+                        if let Err(e) = self.restore(saved) {
+                            tracing::warn!("could not put the previous clipboard back: {e}");
+                        }
+                    }
+                }
             }
             Cmd::SetClipboard(text) => {
                 if let Err(e) = self.put_text(&text) {
@@ -558,33 +573,61 @@ impl Service {
         }
     }
 
-    fn insert(&self, text: &str, mode: Mode) -> Result<Outcome, InjectError> {
+    /// Leave `text` on the clipboard for the user to paste.
+    fn leave(&self, text: &str, outcome: Outcome) -> Result<Outcome, InjectError> {
+        self.put_text(text)?;
+        Ok(outcome)
+    }
+
+    /// Insert `text` into the focused app. Returns the outcome, and the user's saved
+    /// clipboard when it still has to be put back (after the outcome is reported).
+    fn insert(&self, text: &str, mode: Mode) -> (Result<Outcome, InjectError>, Option<Saved>) {
         let app = focused_app();
-        let terminal = is_terminal(&app);
-        if mode == Mode::Type {
-            wait_modifiers_released();
-            let chars = type_text(text)?;
-            return Ok(Outcome::Typed { app, chars });
+        // Windows drops keys sent to an app running as administrator, without an error, so
+        // neither a paste nor typing would arrive.
+        if focused_is_elevated() {
+            tracing::info!(%app, "the app runs as administrator; leaving the text on the clipboard");
+            return (self.leave(text, Outcome::Elevated { app }), None);
         }
+        if mode == Mode::Type {
+            if !keys_released(&TYPING_BLOCKERS) {
+                tracing::warn!(%app, "keys still held; leaving the text on the clipboard");
+                return (self.leave(text, Outcome::LeftOnClipboard { app }), None);
+            }
+            let typed = type_text(text).map(|chars| Outcome::Typed { app, chars });
+            return (typed, None);
+        }
+        let terminal = is_terminal(&app);
 
         // 1. Save the user's clipboard.
         let saved = self.save();
 
         // 2. Offer our text. Some apps read the clipboard as soon as it changes and paste
         //    from that copy, so give them a moment before pressing paste.
-        self.offer(text)?;
+        if let Err(e) = self.offer(text) {
+            return (Err(e), Some(saved));
+        }
         self.pump_for(Duration::from_millis(40));
         let prefetched = READ_AT.with(|r| r.take()).is_some();
-        wait_modifiers_released();
+        // Ctrl+V with Windows or Alt still down from the hotkey is another shortcut (Win +
+        // Ctrl + V opens the sound settings; Ctrl + Alt is AltGr on many layouts).
+        if !keys_released(&PASTE_BLOCKERS) {
+            tracing::warn!(%app, "Windows or Alt key still held; leaving the text on the clipboard");
+            return (self.leave(text, Outcome::LeftOnClipboard { app }), None);
+        }
 
         // 3. Paste, and wait for the app to ask for the text.
         let started = Instant::now();
-        send_paste(&app)?;
+        if let Err(e) = send_paste(&app) {
+            return (Err(e), Some(saved));
+        }
         let mut read_at = self.wait_read(Duration::from_millis(1500));
         if read_at.is_none() && !prefetched && mode == Mode::Auto && !lost() {
             // An app that has only just opened can drop the first paste key.
             self.pump_for(Duration::from_millis(150));
-            send_paste(&app)?;
+            if let Err(e) = send_paste(&app) {
+                return (Err(e), Some(saved));
+            }
             read_at = self.wait_read(Duration::from_millis(700));
         }
 
@@ -597,48 +640,45 @@ impl Service {
             }
             None if lost() => {
                 // Someone copied during the paste; leave their content alone.
-                return Ok(Outcome::Pasted {
+                let outcome = Outcome::Pasted {
                     after: started.elapsed(),
                     terminal,
                     app,
-                });
+                };
+                return (Ok(outcome), None);
+            }
+            None if mode == Mode::Auto && is_browser(&app) => {
+                // A browser reads the clipboard whenever a text box has focus, so none has.
+                tracing::info!(%app, "the browser ignored the paste (no text box); leaving the text on the clipboard");
+                return (self.leave(text, Outcome::NoTextField { app }), None);
             }
             None if mode == Mode::Auto => {
-                tracing::info!(%app, "the app ignored the paste; typing the text instead");
-                let typed = type_text(text);
-                if let Err(e) = self.restore(saved) {
-                    tracing::warn!("could not put the previous clipboard back: {e}");
+                if !keys_released(&TYPING_BLOCKERS) {
+                    return (self.leave(text, Outcome::LeftOnClipboard { app }), None);
                 }
-                return match typed {
-                    Ok(chars) => Ok(Outcome::Typed { app, chars }),
+                tracing::info!(%app, "the app ignored the paste; typing the text instead");
+                return match type_text(text) {
+                    Ok(chars) => (Ok(Outcome::Typed { app, chars }), Some(saved)),
                     Err(e) => {
                         tracing::warn!(%app, "typing failed too: {e}");
-                        self.put_text(text)?;
-                        Ok(Outcome::LeftOnClipboard { app })
+                        (self.leave(text, Outcome::LeftOnClipboard { app }), None)
                     }
                 };
             }
             None => {
                 tracing::warn!(%app, "no app read the dictated text; leaving it on the clipboard");
-                self.put_text(text)?;
-                return Ok(Outcome::LeftOnClipboard { app });
+                return (self.leave(text, Outcome::LeftOnClipboard { app }), None);
             }
         };
         let after = read_at.duration_since(started);
 
-        // 4. Put the old clipboard back once the app has its copy.
-        // The text is in the app by now, so a failure here only costs the old clipboard.
-        self.pump_for(Duration::from_millis(150));
-        if !lost() {
-            if let Err(e) = self.restore(saved) {
-                tracing::warn!("could not put the previous clipboard back: {e}");
-            }
-        }
-        Ok(Outcome::Pasted {
+        // 4. The caller puts the old clipboard back once this is reported.
+        let outcome = Outcome::Pasted {
             after,
             terminal,
             app,
-        })
+        };
+        (Ok(outcome), Some(saved))
     }
 
     fn wait_read(&self, limit: Duration) -> Option<Instant> {
@@ -657,7 +697,9 @@ impl Service {
     }
 
     fn backspace(&self, n: usize) -> Result<(), InjectError> {
-        wait_modifiers_released();
+        if !keys_released(&TYPING_BLOCKERS) {
+            return Err(InjectError::Win32("a modifier key is still held".into()));
+        }
         for _ in 0..n {
             key(VK_BACK, true)?;
             key(VK_BACK, false)?;
@@ -675,7 +717,9 @@ impl Service {
         let saved = self.save();
         // SAFETY: a plain query.
         let before = unsafe { GetClipboardSequenceNumber() };
-        wait_modifiers_released();
+        if !keys_released(&TYPING_BLOCKERS) {
+            return String::new();
+        }
         if chord(&[VK_CONTROL], VIRTUAL_KEY(u16::from(b'C'))).is_err() {
             return String::new();
         }
@@ -832,19 +876,84 @@ fn send_paste(app: &str) -> Result<(), InjectError> {
     }
 }
 
-/// Wait (up to 400 ms) until Shift, Ctrl, Alt and Windows are up, so a key still held from
-/// the hotkey doesn't turn the paste into another shortcut.
-fn wait_modifiers_released() {
-    let end = Instant::now() + Duration::from_millis(400);
-    while Instant::now() < end {
-        let held = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-            .iter()
-            // SAFETY: a plain query; the high bit means "down".
-            .any(|k| unsafe { GetAsyncKeyState(i32::from(k.0)) } < 0);
-        if !held {
-            return;
+/// Keys that turn Ctrl+V into another shortcut when still held.
+const PASTE_BLOCKERS: [VIRTUAL_KEY; 3] = [VK_MENU, VK_LWIN, VK_RWIN];
+/// Keys that turn typed letters into shortcuts (Ctrl + W closes the tab, Win + L locks).
+const TYPING_BLOCKERS: [VIRTUAL_KEY; 4] = [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+
+fn held(keys: &[VIRTUAL_KEY]) -> bool {
+    keys.iter()
+        // SAFETY: a plain query; the high bit means "down".
+        .any(|k| unsafe { GetAsyncKeyState(i32::from(k.0)) } < 0)
+}
+
+/// Wait until the keys still held from the hotkey are let go: up to 400 ms for any modifier
+/// (a stray Shift or Ctrl is harmless after that), then up to 3 s in all for `blockers`.
+/// False if a blocker is still held.
+fn keys_released(blockers: &[VIRTUAL_KEY]) -> bool {
+    let start = Instant::now();
+    let any = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+    while held(&any) && start.elapsed() < Duration::from_millis(400) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    while held(blockers) {
+        if start.elapsed() > Duration::from_secs(3) {
+            return false;
         }
         thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Whether a process token is elevated (None if it can't be read).
+fn token_elevated(process: HANDLE) -> Option<bool> {
+    // SAFETY: the token handle is closed before returning; GetTokenInformation writes at
+    // most `size_of::<TOKEN_ELEVATION>()` bytes into `e`.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let r = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(std::ptr::from_mut(&mut e).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        r.ok().map(|()| e.TokenIsElevated != 0)
+    }
+}
+
+/// Whether the focused window belongs to a program with more rights than Vaani (run as
+/// administrator, Task Manager, a UAC prompt): Windows then silently drops the keys Vaani
+/// sends (User Interface Privilege Isolation).
+fn focused_is_elevated() -> bool {
+    static SELF_ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: a pseudo handle for our own process; nothing to close.
+    if *SELF_ELEVATED.get_or_init(|| token_elevated(unsafe { GetCurrentProcess() }) == Some(true)) {
+        return false;
+    }
+    // SAFETY: plain queries; handles are closed before returning.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        // Our own user's ordinary programs always let us read their token; a program run as
+        // administrator, or as another user, doesn't.
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let elevated = token_elevated(process);
+        let _ = CloseHandle(process);
+        elevated.unwrap_or(true)
     }
 }
 

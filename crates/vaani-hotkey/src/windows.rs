@@ -16,13 +16,17 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
-    TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetTimer,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 use crate::{HotkeyError, HotkeyEvent, Listener, Watch, keysym_for, name_for_keysym};
@@ -179,35 +183,102 @@ enum Sink {
 }
 
 static SINKS: Mutex<Vec<Sink>> = Mutex::new(Vec::new());
+/// A dictation is being recorded (see [`crate::set_recording`]).
+pub(crate) static RECORDING: AtomicBool = AtomicBool::new(false);
+/// The Esc press now held was kept from the app, so its key-up is kept too.
+static ESC_KEPT: AtomicBool = AtomicBool::new(false);
 /// Keys down right now, as the hook has seen them.
 static HELD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static HOOK: OnceLock<Result<(), String>> = OnceLock::new();
 
+/// How often the hook is put back in place (see [`ensure_hook`]).
+const REINSTALL: Duration = Duration::from_secs(60);
+
+fn install() -> windows::core::Result<HHOOK> {
+    // SAFETY: a plain hook install on the calling thread; `proc_` has the signature Windows
+    // expects and the thread runs a message loop, which the hook needs to be called.
+    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_), None, 0) }
+}
+
+/// Whether nothing depends on the hook's current view of the keyboard: no key down, no
+/// shortcut being captured. Keys Windows says are up are dropped first (their key-up may
+/// have gone to a hook that was removed).
+fn quiet() -> bool {
+    let no_keys = HELD.lock().is_ok_and(|mut h| {
+        // SAFETY: GetAsyncKeyState only reads the key state; any vk value is valid.
+        h.retain(|&k| unsafe { GetAsyncKeyState(k as i32) } < 0);
+        h.is_empty()
+    });
+    no_keys
+        && SINKS
+            .lock()
+            .is_ok_and(|s| !s.iter().any(|s| matches!(s, Sink::Capture { .. })))
+}
+
+/// No key is down, so a hotkey still marked as held lost its key-up (to a removed hook):
+/// report it let go now, so a dictation doesn't run on and the next press counts.
+fn release_stuck() {
+    let Ok(mut sinks) = SINKS.lock() else { return };
+    for sink in sinks.iter_mut() {
+        if let Sink::Listen {
+            tx, down, cmd_down, ..
+        } = sink
+        {
+            if std::mem::take(down) {
+                tracing::warn!("the hotkey's key-up went missing; finishing the dictation");
+                let _ = tx.send(HotkeyEvent::Up);
+            }
+            if std::mem::take(cmd_down) {
+                let _ = tx.send(HotkeyEvent::CommandUp);
+            }
+        }
+    }
+}
+
 /// Install the hook thread once. Later calls return the first result.
+///
+/// Windows silently removes a low-level hook that once took too long to answer (over about
+/// a second, which a busy or paging laptop can cause), and the app is never told. So the
+/// thread runs at high priority, and every [`REINSTALL`] it installs a fresh hook and drops
+/// the old one while no key is down: a hook that was removed comes back within a minute.
 fn ensure_hook() -> Result<(), HotkeyError> {
     HOOK.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("hotkey".into())
             .spawn(move || {
-                // SAFETY: a plain hook install on this thread; `proc_` has the signature
-                // Windows expects and the thread runs a message loop below, which the
-                // hook needs to be called.
-                let hook: windows::core::Result<HHOOK> =
-                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_), None, 0) };
-                match hook {
-                    Ok(_) => {
+                // SAFETY: changing the priority of this thread only. The hook procedure must
+                // answer within Windows' time limit even while the speech model keeps every
+                // core busy.
+                let _ =
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+                let mut hook = match install() {
+                    Ok(h) => {
                         let _ = tx.send(Ok(()));
+                        h
                     }
                     Err(e) => {
                         let _ = tx.send(Err(e.to_string()));
                         return;
                     }
-                }
+                };
+                // SAFETY: a thread timer (no window); WM_TIMER arrives in the loop below.
+                unsafe { SetTimer(None, 0, REINSTALL.as_millis() as u32, None) };
                 let mut msg = MSG::default();
                 // SAFETY: standard message loop on the thread that owns the hook.
                 unsafe {
                     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
+                            if quiet() {
+                                release_stuck();
+                                // New first, then the old one, so no key is missed between.
+                                if let Ok(fresh) = install() {
+                                    let _ = UnhookWindowsHookEx(hook);
+                                    hook = fresh;
+                                }
+                            }
+                            continue;
+                        }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -241,6 +312,21 @@ unsafe extern "system" fn proc_(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if down || up {
                 on_key(info.vkCode, down);
+                // Esc while recording cancels the dictation; the app shouldn't also get it.
+                if info.vkCode == VK_ESCAPE {
+                    let keep = if down {
+                        let r = RECORDING.load(Ordering::Relaxed);
+                        if r {
+                            ESC_KEPT.store(true, Ordering::Relaxed);
+                        }
+                        r
+                    } else {
+                        ESC_KEPT.swap(false, Ordering::Relaxed)
+                    };
+                    if keep {
+                        return LRESULT(1);
+                    }
+                }
             }
         }
     }

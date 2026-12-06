@@ -56,6 +56,33 @@ pub enum Outcome {
     Typed { app: String, chars: usize },
     /// Nobody read it; the text is left on the clipboard.
     LeftOnClipboard { app: String },
+    /// The focused app runs as administrator and Vaani doesn't, so Windows drops the keys
+    /// Vaani sends; the text is left on the clipboard.
+    Elevated { app: String },
+    /// A web browser ignored the paste: no text box had focus. Typing the words instead
+    /// would fire the page's one-key shortcuts (Gmail, YouTube, X), so they are left on the
+    /// clipboard.
+    NoTextField { app: String },
+}
+
+const BROWSERS: &[&str] = &[
+    "chrome",
+    "msedge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "chromium",
+    "librewolf",
+    "waterfox",
+    "floorp",
+    "thorium",
+    "iexplore",
+];
+
+/// Whether a program name or window class (lowercase) is a web browser.
+pub fn is_browser(app: &str) -> bool {
+    matches!(app, "arc" | "zen") || BROWSERS.iter().any(|b| app.contains(b))
 }
 
 const TERMINALS: &[&str] = &[
@@ -118,6 +145,26 @@ mod tests {
         }
         for t in ["firefox", "code", "libreoffice-writer", "xed", "slack"] {
             assert!(!is_terminal(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn browser_detection() {
+        for b in [
+            "chrome",
+            "msedge",
+            "firefox",
+            "brave",
+            "arc",
+            "google-chrome",
+            "opera",
+        ] {
+            assert!(is_browser(b), "{b}");
+        }
+        for t in [
+            "notepad", "winword", "code", "slack", "search", "explorer", "zenity",
+        ] {
+            assert!(!is_browser(t), "{t}");
         }
     }
 }

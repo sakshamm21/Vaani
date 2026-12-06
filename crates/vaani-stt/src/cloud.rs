@@ -72,7 +72,7 @@ pub const PROVIDERS: &[Provider] = &[
         api: Api::Sarvam,
         name: "Sarvam (Indian languages)",
         base_url: "https://api.sarvam.ai",
-        default_model: "saarika:v2.5",
+        default_model: "saaras:v4",
         key_url: "https://dashboard.sarvam.ai/",
     },
     Provider {
@@ -87,6 +87,18 @@ pub const PROVIDERS: &[Provider] = &[
 
 pub fn provider(id: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.id == id)
+}
+
+/// A model the provider no longer serves, saved by an older Vaani as its default: Sarvam
+/// replaced Saarika with Saaras.
+fn retired(provider: &Provider, model: &str) -> bool {
+    provider.id == "sarvam" && model.starts_with("saarika")
+}
+
+/// The longest audio the provider takes in one request, in 16 kHz samples, when it has a
+/// limit: Sarvam's REST API refuses more than 30 s.
+pub fn piece_limit(provider_id: &str) -> Option<usize> {
+    (provider_id == "sarvam").then_some(16_000 * 28)
 }
 
 pub struct CloudEngine {
@@ -142,12 +154,14 @@ impl CloudEngine {
             } else {
                 base_url.trim_end_matches('/').into()
             },
-            model: if model.is_empty() {
+            model: if model.is_empty() || retired(provider, model) {
                 provider.default_model.into()
             } else {
                 model.into()
             },
-            model_is_default: model.is_empty() || model == provider.default_model,
+            model_is_default: model.is_empty()
+                || model == provider.default_model
+                || retired(provider, model),
             api_key: api_key.into(),
             vocabulary: Vec::new(),
             context: String::new(),
@@ -218,7 +232,7 @@ impl SttEngine for CloudEngine {
             Api::ElevenLabs if hinglish => self.elevenlabs(audio, None)?,
             Api::ElevenLabs => self.elevenlabs(audio, lang)?,
             Api::AssemblyAi => self.assemblyai(audio, lang)?,
-            Api::Sarvam => self.sarvam(audio, lang)?,
+            Api::Sarvam => self.sarvam(audio, lang, hinglish)?,
         };
         // A prompt-taking model sometimes repeats its prompt instead of hearing anything.
         if !prompt.is_empty() && crate::echoes_prompt(&text, &prompt) {
@@ -257,11 +271,11 @@ impl CloudEngine {
     }
 
     /// FLAC for the hosted services (about half the size of WAV, same audio, so long
-    /// dictations upload faster); WAV for self-hosted servers and Sarvam.
+    /// dictations upload faster); WAV for self-hosted servers.
     fn encode(&self, samples: &[f32]) -> Audio {
         let flac_ok = matches!(
             self.provider.id,
-            "groq" | "openai" | "deepgram" | "elevenlabs" | "assemblyai"
+            "groq" | "openai" | "deepgram" | "elevenlabs" | "assemblyai" | "sarvam"
         );
         if flac_ok {
             if let Some(bytes) = flac_16k(samples) {
@@ -405,17 +419,32 @@ impl CloudEngine {
         Err(SttError::Engine("AssemblyAI took too long".into()))
     }
 
-    fn sarvam(&self, audio: Audio, lang: Option<&str>) -> Result<String, SttError> {
+    fn sarvam(&self, audio: Audio, lang: Option<&str>, hinglish: bool) -> Result<String, SttError> {
         // Sarvam wants codes such as "hi-IN"; "unknown" lets it detect the language.
         let code = match lang {
             Some(l) if l.contains('-') => l.to_string(),
             Some(l) => format!("{l}-IN"),
             None => "unknown".into(),
         };
-        let form = reqwest::blocking::multipart::Form::new()
+        let mut form = reqwest::blocking::multipart::Form::new()
             .part("file", audio_part(audio)?)
             .text("model", self.model.clone())
             .text("language_code", code);
+        if self.model.starts_with("saaras") {
+            // "translit" writes Hindi in Latin letters and keeps English words in English:
+            // Hinglish as people type it, straight from the recognizer.
+            form = form.text("mode", if hinglish { "translit" } else { "transcribe" });
+        }
+        let terms: Vec<&str> = self
+            .vocabulary
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty() && w.chars().count() <= 64)
+            .take(50)
+            .collect();
+        if !terms.is_empty() && self.model.starts_with("saaras:v4") {
+            form = form.text("keyterms", serde_json::json!(terms).to_string());
+        }
         let body = self.call(
             self.client
                 .post(format!("{}/speech-to-text", self.base_url))

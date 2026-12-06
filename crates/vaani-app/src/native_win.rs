@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -18,9 +18,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    ASFW_ANY, AllowSetForegroundWindow, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Where the pill waits while hidden.
@@ -77,24 +78,40 @@ fn move_to(h: HWND, x: i32, y: i32, show: bool) {
 }
 
 /// The pill's native window.
-pub struct Pill {
-    hwnd: Rc<Cell<isize>>,
+pub struct Pill(Rc<Place>);
+
+/// Where the pill is, shared with the window's resize handler.
+struct Place {
+    hwnd: Cell<isize>,
     margin_bottom: i32,
     on_screen: Cell<bool>,
     placed: Cell<(i32, i32, i32, i32)>,
+    /// When the pill was last put back on top.
+    raised: Cell<Instant>,
 }
+
+/// How often the pill is put back above windows raised since it appeared. Not every frame:
+/// each raise reorders the topmost windows, which other always-on-top windows and
+/// accessibility tools notice.
+const RAISE_EVERY: Duration = Duration::from_millis(500);
 
 impl Pill {
     pub fn new(window: &gtk4::Window, _size: (i32, i32), margin_bottom: i32) -> Self {
-        let hwnd = Rc::new(Cell::new(0isize));
+        let place = Rc::new(Place {
+            hwnd: Cell::new(0),
+            margin_bottom,
+            on_screen: Cell::new(false),
+            placed: Cell::new((0, 0, 0, 0)),
+            raised: Cell::new(Instant::now()),
+        });
         {
-            let hwnd = hwnd.clone();
+            let place = place.clone();
             window.connect_realize(move |w| {
                 let Some(h) = hwnd_of(w) else {
                     tracing::warn!("overlay: no native window; it may take focus");
                     return;
                 };
-                hwnd.set(h.0 as isize);
+                place.hwnd.set(h.0 as isize);
                 // SAFETY: adjusting the extended style of our own window: never activated by
                 // clicks, no taskbar button, always on top.
                 unsafe {
@@ -104,23 +121,19 @@ impl Pill {
                     SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
                 }
                 move_to(h, AWAY, AWAY, false);
+                // The window grows downwards when the caption appears; put it back in place
+                // before that frame is drawn, so the pill doesn't jump.
+                if let Some(surface) = w.surface() {
+                    let place = place.clone();
+                    surface.connect_layout(move |_, _, _| place.keep_placed());
+                }
             });
         }
-        Self {
-            hwnd,
-            margin_bottom,
-            on_screen: Cell::new(false),
-            placed: Cell::new((0, 0, 0, 0)),
-        }
-    }
-
-    fn handle(&self) -> Option<HWND> {
-        let h = self.hwnd.get();
-        (h != 0).then_some(HWND(h as *mut _))
+        Self(place)
     }
 
     pub fn shown(&self, _window: &gtk4::Window) -> bool {
-        self.on_screen.get()
+        self.0.on_screen.get()
     }
 
     pub fn show(&self, window: &gtk4::Window) {
@@ -128,21 +141,32 @@ impl Pill {
             // First time: GTK maps it (off screen, see realize).
             window.set_visible(true);
         }
-        self.on_screen.set(true);
-        self.placed.set((0, 0, 0, 0));
-        self.keep_placed(window, self.margin_bottom);
+        self.0.on_screen.set(true);
+        self.0.placed.set((0, 0, 0, 0));
+        self.0.keep_placed();
     }
 
     pub fn hide(&self, _window: &gtk4::Window) {
-        self.on_screen.set(false);
-        if let Some(h) = self.handle() {
+        self.0.on_screen.set(false);
+        if let Some(h) = self.0.handle() {
             move_to(h, AWAY, AWAY, false);
         }
     }
 
     /// Bottom centre of the work area under the pointer; again whenever the window grows or
-    /// shrinks with the caption. Topmost each time, above windows raised meanwhile.
-    pub fn keep_placed(&self, _window: &gtk4::Window, margin_bottom: i32) {
+    /// shrinks with the caption. Back on top every so often, above windows raised meanwhile.
+    pub fn keep_placed(&self, _window: &gtk4::Window, _margin_bottom: i32) {
+        self.0.keep_placed();
+    }
+}
+
+impl Place {
+    fn handle(&self) -> Option<HWND> {
+        let h = self.hwnd.get();
+        (h != 0).then_some(HWND(h as *mut _))
+    }
+
+    fn keep_placed(&self) {
         let Some(h) = self.handle() else { return };
         if !self.on_screen.get() {
             return;
@@ -163,12 +187,14 @@ impl Pill {
         };
         self.placed
             .set((area.left, area.top, area.right, area.bottom));
-        let margin = (f64::from(margin_bottom) * scale(h)).round() as i32;
+        let margin = (f64::from(self.margin_bottom) * scale(h)).round() as i32;
         let x = area.left + ((area.right - area.left) - w) / 2;
         let y = area.bottom - ht - margin;
         if first || (r.left, r.top) != (x, y) {
             move_to(h, x, y, true);
-        } else {
+            self.raised.set(Instant::now());
+        } else if self.raised.get().elapsed() >= RAISE_EVERY {
+            self.raised.set(Instant::now());
             // SAFETY: keep it above windows raised since; no move, no activation.
             let _ = unsafe {
                 SetWindowPos(
@@ -183,6 +209,14 @@ impl Pill {
             };
         }
     }
+}
+
+/// Let the running Vaani bring its Settings window to the front. Windows lets only the
+/// program the user just started (this one, from the Start menu or a terminal) take the
+/// foreground; without this the window could open behind others.
+pub fn allow_foreground() {
+    // SAFETY: a plain call; failing only means the window may open behind others.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
 /// Move a normal window to the centre of the work area under the pointer. Returns true when

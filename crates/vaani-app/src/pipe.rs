@@ -70,6 +70,9 @@ pub fn try_call(call: Call) -> Result<Option<String>> {
                 Err(e) => return Err(e).context("could not reach the running Vaani"),
             }
         };
+        if call == Call::ShowSettings {
+            crate::native_win::allow_foreground();
+        }
         let talk = async move {
             let (rd, mut wr) = tokio::io::split(pipe);
             wr.write_all(format!("{}\n", call.name()).as_bytes())

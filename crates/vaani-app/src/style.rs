@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -393,11 +394,12 @@ pub fn ensure_fonts() -> bool {
 
 thread_local! {
     static PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
-    static APPLIED: Cell<Option<Theme>> = const { Cell::new(None) };
+    static APPLIED: Cell<Option<(Theme, bool)>> = const { Cell::new(None) };
 }
 
 /// Whether the desktop itself is dark, judged once from its GTK theme name
 /// (Mint-Y-Dark, Adwaita-dark, ...) or the GTK_THEME override.
+#[cfg(not(windows))]
 fn desktop_is_dark() -> bool {
     static D: OnceLock<bool> = OnceLock::new();
     *D.get_or_init(|| {
@@ -409,8 +411,30 @@ fn desktop_is_dark() -> bool {
         let prefer = gtk4::Settings::default()
             .map(|s| s.is_gtk_application_prefer_dark_theme())
             .unwrap_or(false);
-        prefer || format!("{env} {name}").to_lowercase().contains("dark") || windows_dark()
+        prefer || format!("{env} {name}").to_lowercase().contains("dark")
     })
+}
+
+/// Whether the system is dark now. Windows: read again every 2 seconds, so Vaani follows a
+/// switch between light and dark mode (by hand or on a schedule) while it runs.
+#[cfg(windows)]
+fn system_dark() -> bool {
+    thread_local! {
+        static SEEN: Cell<Option<(std::time::Instant, bool)>> = const { Cell::new(None) };
+    }
+    SEEN.with(|seen| match seen.get() {
+        Some((at, dark)) if at.elapsed() < std::time::Duration::from_secs(2) => dark,
+        _ => {
+            let dark = windows_dark();
+            seen.set(Some((std::time::Instant::now(), dark)));
+            dark
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn system_dark() -> bool {
+    desktop_is_dark()
 }
 
 /// Windows: Settings > Personalisation > Colours > "Choose your app mode".
@@ -422,21 +446,16 @@ fn windows_dark() -> bool {
         .is_ok_and(|v| v == 0)
 }
 
-#[cfg(not(windows))]
-fn windows_dark() -> bool {
-    false
-}
-
 /// Load the stylesheet for `theme`. Cheap to call; does nothing if already applied.
 pub fn apply(theme: Theme) {
-    if APPLIED.with(|a| a.get()) == Some(theme) {
-        return;
-    }
     let dark = match theme {
-        Theme::System => desktop_is_dark(),
+        Theme::System => system_dark(),
         Theme::Light => false,
         Theme::Dark => true,
     };
+    if APPLIED.with(|a| a.get()) == Some((theme, dark)) {
+        return;
+    }
     DARK.store(dark, Ordering::Relaxed);
     if let Some(s) = gtk4::Settings::default() {
         // Same base on every distro: GTK's own theme, painted with our palette.
@@ -461,5 +480,5 @@ pub fn apply(theme: Theme) {
             provider.load_from_data(&css);
         }
     });
-    APPLIED.with(|a| a.set(Some(theme)));
+    APPLIED.with(|a| a.set(Some((theme, dark))));
 }
