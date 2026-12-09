@@ -7,29 +7,69 @@ use std::sync::Mutex;
 use std::thread;
 
 /// Players we paused (D-Bus names on Linux, app IDs on Windows), so only those are resumed.
-static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// `pausing` counts pauses still running; `resume_due` says the dictation already ended,
+/// so those pauses resume their players themselves when they finish.
+struct Paused {
+    names: Vec<String>,
+    pausing: usize,
+    resume_due: bool,
+}
+
+static PAUSED: Mutex<Paused> = Mutex::new(Paused {
+    names: Vec::new(),
+    pausing: 0,
+    resume_due: false,
+});
 
 /// Pause every player that is playing. Runs in the background so recording starts at once.
 pub fn pause() {
-    let _ = thread::Builder::new()
-        .name("media-pause".into())
-        .spawn(|| match pause_playing() {
-            Ok(names) if !names.is_empty() => {
-                tracing::debug!(?names, "paused media");
-                if let Ok(mut p) = PAUSED.lock() {
-                    p.extend(names);
-                }
+    if let Ok(mut p) = PAUSED.lock() {
+        p.pausing += 1;
+        p.resume_due = false;
+    }
+    let spawned = thread::Builder::new().name("media-pause".into()).spawn(|| {
+        let names = match pause_playing() {
+            Ok(names) => names,
+            Err(e) => {
+                tracing::debug!("media pause skipped: {e}");
+                Vec::new()
             }
-            Ok(_) => {}
-            Err(e) => tracing::debug!("media pause skipped: {e}"),
+        };
+        if !names.is_empty() {
+            tracing::debug!(?names, "paused media");
+        }
+        let late = PAUSED.lock().ok().and_then(|mut p| {
+            p.pausing = p.pausing.saturating_sub(1);
+            p.names.extend(names);
+            // A short dictation can end before the pause does: resume right away.
+            (p.resume_due && p.pausing == 0).then(|| {
+                p.resume_due = false;
+                std::mem::take(&mut p.names)
+            })
         });
+        if let Some(names) = late.filter(|n| !n.is_empty()) {
+            if let Err(e) = play(&names) {
+                tracing::debug!("media resume failed: {e}");
+            }
+        }
+    });
+    if spawned.is_err() {
+        if let Ok(mut p) = PAUSED.lock() {
+            p.pausing = p.pausing.saturating_sub(1);
+        }
+    }
 }
 
 /// Resume the players paused by [`pause`].
 pub fn resume() {
     let names = PAUSED
         .lock()
-        .map(|mut p| std::mem::take(&mut *p))
+        .map(|mut p| {
+            if p.pausing > 0 {
+                p.resume_due = true;
+            }
+            std::mem::take(&mut p.names)
+        })
         .unwrap_or_default();
     if names.is_empty() {
         return;

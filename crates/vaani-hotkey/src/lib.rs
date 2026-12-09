@@ -232,6 +232,16 @@ pub fn listen(
     }
 }
 
+/// Tell the listener whether a dictation is being recorded. On Windows, Esc then cancels the
+/// dictation without also reaching the app (where it would close a dialog or clear a
+/// draft). Elsewhere it does nothing.
+pub fn set_recording(on: bool) {
+    #[cfg(windows)]
+    windows::RECORDING.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// Wait for the next key press from a pickable key and return its name (for the settings
 /// "press a key" button). On Windows keys pressed together give a chord ("Ctrl+Super").
 /// Returns None after `timeout`.

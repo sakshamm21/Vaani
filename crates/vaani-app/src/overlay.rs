@@ -41,6 +41,8 @@ enum Mode {
     Recording,
     Processing,
     Done,
+    /// The dictation had nothing to type (no words heard).
+    Missed,
 }
 
 struct Anim {
@@ -154,11 +156,22 @@ impl Overlay {
             .ok()
             .and_then(|l| l.as_ref().map(|(t, _)| *t))
             .filter(|t| t.elapsed() < Duration::from_millis(700));
+        let just_missed = self
+            .shared
+            .missed
+            .lock()
+            .ok()
+            .and_then(|m| *m)
+            .filter(|t| t.elapsed() < Duration::from_millis(1500));
         let mode = match state {
             State::Recording => Mode::Recording,
             State::Processing => Mode::Processing,
-            State::Idle if just_done.is_some() => Mode::Done,
-            State::Idle => Mode::Hidden,
+            State::Idle => match (just_done, just_missed) {
+                (Some(d), Some(m)) if m > d => Mode::Missed,
+                (Some(_), _) => Mode::Done,
+                (None, Some(_)) => Mode::Missed,
+                (None, None) => Mode::Hidden,
+            },
         };
         let mode = if enabled { mode } else { Mode::Hidden };
         let _ = &self.shown_done_for;
@@ -259,6 +272,10 @@ impl Overlay {
                 self.label.set_text("Inserted");
                 self.hint.set_visible(false);
             }
+            Mode::Missed => {
+                self.label.set_text("Didn't catch that");
+                self.hint.set_visible(false);
+            }
         }
         if !self.native.shown(&self.window) {
             self.native.show(&self.window);
@@ -343,6 +360,16 @@ fn draw(cr: &cairo::Context, w: i32, h: i32, a: &Anim) {
             cr.move_to(4.0, cy);
             cr.line_to(10.0, cy + 6.0);
             cr.line_to(21.0, cy - 7.0);
+            let _ = cr.stroke();
+        }
+        Mode::Missed => {
+            // A short dash: nothing was typed.
+            let (r, g, b) = pill_colors().dot;
+            cr.set_source_rgba(r, g, b, 0.8);
+            cr.set_line_width(3.0);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.move_to(6.0, cy);
+            cr.line_to(19.0, cy);
             let _ = cr.stroke();
         }
         Mode::Hidden => {}

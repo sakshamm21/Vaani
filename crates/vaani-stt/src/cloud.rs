@@ -72,7 +72,7 @@ pub const PROVIDERS: &[Provider] = &[
         api: Api::Sarvam,
         name: "Sarvam (Indian languages)",
         base_url: "https://api.sarvam.ai",
-        default_model: "saarika:v2.5",
+        default_model: "saaras:v4",
         key_url: "https://dashboard.sarvam.ai/",
     },
     Provider {
@@ -89,6 +89,18 @@ pub fn provider(id: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.id == id)
 }
 
+/// A model the provider no longer serves, saved by an older Vaani as its default: Sarvam
+/// replaced Saarika with Saaras.
+fn retired(provider: &Provider, model: &str) -> bool {
+    provider.id == "sarvam" && model.starts_with("saarika")
+}
+
+/// The longest audio the provider takes in one request, in 16 kHz samples, when it has a
+/// limit: Sarvam's REST API refuses more than 30 s.
+pub fn piece_limit(provider_id: &str) -> Option<usize> {
+    (provider_id == "sarvam").then_some(16_000 * 28)
+}
+
 pub struct CloudEngine {
     pub provider: &'static Provider,
     pub base_url: String,
@@ -102,6 +114,8 @@ pub struct CloudEngine {
     /// What was said just before (the previous piece or dictation), for engines that take
     /// a prompt: they keep spelling, casing and language consistent with it.
     pub context: String,
+    /// The languages the user speaks, English first (see [`SttEngine::set_spoken`]).
+    pub spoken: Vec<String>,
     client: reqwest::blocking::Client,
     /// The time allowed for the request in flight, from the length of its audio.
     limit: Duration,
@@ -142,15 +156,18 @@ impl CloudEngine {
             } else {
                 base_url.trim_end_matches('/').into()
             },
-            model: if model.is_empty() {
+            model: if model.is_empty() || retired(provider, model) {
                 provider.default_model.into()
             } else {
                 model.into()
             },
-            model_is_default: model.is_empty() || model == provider.default_model,
+            model_is_default: model.is_empty()
+                || model == provider.default_model
+                || retired(provider, model),
             api_key: api_key.into(),
             vocabulary: Vec::new(),
             context: String::new(),
+            spoken: Vec::new(),
             client,
             limit: Duration::from_secs(60),
         })
@@ -172,6 +189,10 @@ impl SttEngine for CloudEngine {
 
     fn set_context(&mut self, text: &str) {
         self.context = crate::context_tail(text);
+    }
+
+    fn set_spoken(&mut self, languages: &[String]) {
+        self.spoken = languages.to_vec();
     }
 
     fn warm(&mut self) {
@@ -207,7 +228,10 @@ impl SttEngine for CloudEngine {
             crate::prompt_with_context(language, &self.vocabulary, &self.context)
         };
         let text = match self.provider.api {
-            Api::OpenAi => self.openai(audio, lang, &prompt)?,
+            Api::OpenAi if lang.is_none() && self.checks_language(samples.len()) => {
+                self.openai_auto(audio, &prompt)?
+            }
+            Api::OpenAi => self.openai(audio, lang, &prompt, false)?.text,
             // Nova understands languages mixed in one sentence (Hinglish, or switching
             // between English and another language) as "multi"; detection picks just one.
             Api::Deepgram if multi && (hinglish || lang.is_none()) => {
@@ -218,7 +242,7 @@ impl SttEngine for CloudEngine {
             Api::ElevenLabs if hinglish => self.elevenlabs(audio, None)?,
             Api::ElevenLabs => self.elevenlabs(audio, lang)?,
             Api::AssemblyAi => self.assemblyai(audio, lang)?,
-            Api::Sarvam => self.sarvam(audio, lang)?,
+            Api::Sarvam => self.sarvam(audio, lang, hinglish)?,
         };
         // A prompt-taking model sometimes repeats its prompt instead of hearing anything.
         if !prompt.is_empty() && crate::echoes_prompt(&text, &prompt) {
@@ -257,11 +281,11 @@ impl CloudEngine {
     }
 
     /// FLAC for the hosted services (about half the size of WAV, same audio, so long
-    /// dictations upload faster); WAV for self-hosted servers and Sarvam.
+    /// dictations upload faster); WAV for self-hosted servers.
     fn encode(&self, samples: &[f32]) -> Audio {
         let flac_ok = matches!(
             self.provider.id,
-            "groq" | "openai" | "deepgram" | "elevenlabs" | "assemblyai"
+            "groq" | "openai" | "deepgram" | "elevenlabs" | "assemblyai" | "sarvam"
         );
         if flac_ok {
             if let Some(bytes) = flac_16k(samples) {
@@ -405,17 +429,32 @@ impl CloudEngine {
         Err(SttError::Engine("AssemblyAI took too long".into()))
     }
 
-    fn sarvam(&self, audio: Audio, lang: Option<&str>) -> Result<String, SttError> {
+    fn sarvam(&self, audio: Audio, lang: Option<&str>, hinglish: bool) -> Result<String, SttError> {
         // Sarvam wants codes such as "hi-IN"; "unknown" lets it detect the language.
         let code = match lang {
             Some(l) if l.contains('-') => l.to_string(),
             Some(l) => format!("{l}-IN"),
             None => "unknown".into(),
         };
-        let form = reqwest::blocking::multipart::Form::new()
+        let mut form = reqwest::blocking::multipart::Form::new()
             .part("file", audio_part(audio)?)
             .text("model", self.model.clone())
             .text("language_code", code);
+        if self.model.starts_with("saaras") {
+            // "translit" writes Hindi in Latin letters and keeps English words in English:
+            // Hinglish as people type it, straight from the recognizer.
+            form = form.text("mode", if hinglish { "translit" } else { "transcribe" });
+        }
+        let terms: Vec<&str> = self
+            .vocabulary
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty() && w.chars().count() <= 64)
+            .take(50)
+            .collect();
+        if !terms.is_empty() && self.model.starts_with("saaras:v4") {
+            form = form.text("keyterms", serde_json::json!(terms).to_string());
+        }
         let body = self.call(
             self.client
                 .post(format!("{}/speech-to-text", self.base_url))
@@ -434,24 +473,116 @@ impl CloudEngine {
         self.model.clone()
     }
 
-    fn openai(&self, audio: Audio, lang: Option<&str>, prompt: &str) -> Result<String, SttError> {
+    fn openai(
+        &self,
+        audio: Audio,
+        lang: Option<&str>,
+        prompt: &str,
+        verbose: bool,
+    ) -> Result<Heard, SttError> {
         let model = self.model_for(lang);
         if model == self.model {
-            return self.openai_with(audio, &model, lang, prompt);
+            return self.openai_with(audio, &model, lang, prompt, verbose);
         }
         // The language-specific model may be gone from the provider; then use the usual one.
         let copy = Audio {
             bytes: audio.bytes.clone(),
             ..audio
         };
-        self.openai_with(audio, &model, lang, prompt).or_else(|e| {
-            // A network failure would only fail again, and slower.
-            if e.to_string().contains("network:") {
-                return Err(e);
+        self.openai_with(audio, &model, lang, prompt, verbose)
+            .or_else(|e| {
+                // A network failure would only fail again, and slower.
+                if e.to_string().contains("network:") {
+                    return Err(e);
+                }
+                tracing::warn!(%model, "{e}; trying {}", self.model);
+                self.openai_with(copy, &self.model, lang, prompt, verbose)
+            })
+    }
+
+    /// Whether an automatic language guess gets checked: on Whisper models (they report the
+    /// language they heard), and only for clips too short for Whisper to tell reliably.
+    fn checks_language(&self, samples_16k: usize) -> bool {
+        !self.spoken.is_empty()
+            && samples_16k < CHECK_LANGUAGE_BELOW
+            && self.provider.api == Api::OpenAi
+            && self.model.contains("whisper")
+    }
+
+    /// Automatic language on a Whisper model. Whisper guesses the language from the audio
+    /// before it transcribes, and on a clip of a second or two it often guesses one the user
+    /// doesn't speak (Russian or Japanese for a short "done"). A guess outside the user's
+    /// languages is checked by transcribing again in each of them at once, keeping the result
+    /// Whisper was most sure of.
+    fn openai_auto(&self, audio: Audio, prompt: &str) -> Result<String, SttError> {
+        let (bytes, mime, file_name) = (audio.bytes.clone(), audio.mime, audio.file_name);
+        let first = self.openai(audio, None, prompt, true)?;
+        let Some(guess) = first.language.as_deref() else {
+            return Ok(first.text);
+        };
+        let guess = language_code(guess).unwrap_or(guess);
+        if first.text.trim().is_empty() || self.spoken.iter().any(|l| l == guess) {
+            return Ok(first.text);
+        }
+        let t = Instant::now();
+        let tries: Vec<(&str, Option<Heard>)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = self
+                .spoken
+                .iter()
+                .map(|l| {
+                    let audio = Audio {
+                        bytes: bytes.clone(),
+                        mime,
+                        file_name,
+                    };
+                    let job = s.spawn(move || self.openai(audio, Some(l), prompt, true));
+                    (l.as_str(), job)
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|(l, job)| {
+                    let heard = match job.join() {
+                        Ok(Ok(h)) => Some(h),
+                        Ok(Err(e)) => {
+                            tracing::debug!(language = l, "checking the language failed: {e}");
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    (l, heard)
+                })
+                .collect()
+        });
+        let mut best: Option<(&str, Heard)> = None;
+        for (l, heard) in tries {
+            let Some(h) = heard else { continue };
+            if h.text.trim().is_empty() {
+                continue;
             }
-            tracing::warn!(%model, "{e}; trying {}", self.model);
-            self.openai_with(copy, &self.model, lang, prompt)
-        })
+            let sure = h.confidence.unwrap_or(f64::MIN);
+            if best
+                .as_ref()
+                .is_none_or(|(_, b)| sure > b.confidence.unwrap_or(f64::MIN))
+            {
+                best = Some((l, h));
+            }
+        }
+        match best {
+            Some((l, h)) => {
+                tracing::info!(
+                    guessed = guess,
+                    chose = l,
+                    confidence = h.confidence.unwrap_or_default(),
+                    ms = t.elapsed().as_millis() as u64,
+                    "the guessed language isn't one you speak; transcribed again"
+                );
+                Ok(h.text)
+            }
+            None => {
+                tracing::warn!(guessed = guess, "could not check the guessed language");
+                Ok(first.text)
+            }
+        }
     }
 
     fn openai_with(
@@ -460,11 +591,14 @@ impl CloudEngine {
         model: &str,
         lang: Option<&str>,
         prompt: &str,
-    ) -> Result<String, SttError> {
+        verbose: bool,
+    ) -> Result<Heard, SttError> {
+        // verbose_json adds the language Whisper heard and how sure it was of each segment.
+        let format = if verbose { "verbose_json" } else { "json" };
         let mut form = reqwest::blocking::multipart::Form::new()
             .part("file", audio_part(audio)?)
             .text("model", model.to_string())
-            .text("response_format", "json");
+            .text("response_format", format);
         if let Some(l) = lang {
             form = form.text("language", l.to_string());
         }
@@ -479,8 +613,108 @@ impl CloudEngine {
             req = req.bearer_auth(&self.api_key);
         }
         let body = self.call(req)?;
-        Ok(str_at(&body, "/text"))
+        Ok(heard(&body))
     }
+}
+
+/// Clips shorter than this (8 s at 16 kHz) get their automatic language checked.
+const CHECK_LANGUAGE_BELOW: usize = 16_000 * 8;
+
+/// What a Whisper-style server heard.
+struct Heard {
+    text: String,
+    /// The language it reported: a name ("english") from Groq and OpenAI, a code from some
+    /// self-hosted servers.
+    language: Option<String>,
+    /// How sure it was: the mean log-probability of its tokens, weighted by segment length.
+    confidence: Option<f64>,
+}
+
+fn heard(body: &serde_json::Value) -> Heard {
+    let mut sum = 0.0;
+    let mut weight = 0.0;
+    for seg in body
+        .pointer("/segments")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(p) = seg.get("avg_logprob").and_then(serde_json::Value::as_f64) else {
+            continue;
+        };
+        let start = seg.get("start").and_then(serde_json::Value::as_f64);
+        let end = seg.get("end").and_then(serde_json::Value::as_f64);
+        let w = match (start, end) {
+            (Some(s), Some(e)) => (e - s).max(0.1),
+            _ => 1.0,
+        };
+        sum += p * w;
+        weight += w;
+    }
+    Heard {
+        text: str_at(body, "/text"),
+        language: body
+            .pointer("/language")
+            .and_then(|l| l.as_str())
+            .filter(|l| !l.is_empty())
+            .map(|l| l.trim().to_lowercase()),
+        confidence: (weight > 0.0).then(|| sum / weight),
+    }
+}
+
+/// Whisper's languages: code and the name its API reports.
+#[rustfmt::skip]
+const WHISPER_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "english"), ("zh", "chinese"), ("de", "german"), ("es", "spanish"),
+    ("ru", "russian"), ("ko", "korean"), ("fr", "french"), ("ja", "japanese"),
+    ("pt", "portuguese"), ("tr", "turkish"), ("pl", "polish"), ("ca", "catalan"),
+    ("nl", "dutch"), ("ar", "arabic"), ("sv", "swedish"), ("it", "italian"),
+    ("id", "indonesian"), ("hi", "hindi"), ("fi", "finnish"), ("vi", "vietnamese"),
+    ("he", "hebrew"), ("uk", "ukrainian"), ("el", "greek"), ("ms", "malay"),
+    ("cs", "czech"), ("ro", "romanian"), ("da", "danish"), ("hu", "hungarian"),
+    ("ta", "tamil"), ("no", "norwegian"), ("th", "thai"), ("ur", "urdu"),
+    ("hr", "croatian"), ("bg", "bulgarian"), ("lt", "lithuanian"), ("la", "latin"),
+    ("mi", "maori"), ("ml", "malayalam"), ("cy", "welsh"), ("sk", "slovak"),
+    ("te", "telugu"), ("fa", "persian"), ("lv", "latvian"), ("bn", "bengali"),
+    ("sr", "serbian"), ("az", "azerbaijani"), ("sl", "slovenian"), ("kn", "kannada"),
+    ("et", "estonian"), ("mk", "macedonian"), ("br", "breton"), ("eu", "basque"),
+    ("is", "icelandic"), ("hy", "armenian"), ("ne", "nepali"), ("mn", "mongolian"),
+    ("bs", "bosnian"), ("kk", "kazakh"), ("sq", "albanian"), ("sw", "swahili"),
+    ("gl", "galician"), ("mr", "marathi"), ("pa", "punjabi"), ("si", "sinhala"),
+    ("km", "khmer"), ("sn", "shona"), ("yo", "yoruba"), ("so", "somali"),
+    ("af", "afrikaans"), ("oc", "occitan"), ("ka", "georgian"), ("be", "belarusian"),
+    ("tg", "tajik"), ("sd", "sindhi"), ("gu", "gujarati"), ("am", "amharic"),
+    ("yi", "yiddish"), ("lo", "lao"), ("uz", "uzbek"), ("fo", "faroese"),
+    ("ht", "haitian creole"), ("ps", "pashto"), ("tk", "turkmen"), ("nn", "nynorsk"),
+    ("mt", "maltese"), ("sa", "sanskrit"), ("lb", "luxembourgish"), ("my", "myanmar"),
+    ("bo", "tibetan"), ("tl", "tagalog"), ("mg", "malagasy"), ("as", "assamese"),
+    ("tt", "tatar"), ("haw", "hawaiian"), ("ln", "lingala"), ("ha", "hausa"),
+    ("ba", "bashkir"), ("jw", "javanese"), ("su", "sundanese"), ("yue", "cantonese"),
+];
+
+/// Whisper's code for a language code from a system locale ("nb" is Norwegian "no"), if
+/// Whisper knows the language.
+pub fn whisper_code(code: &str) -> Option<&'static str> {
+    let code = match code.to_ascii_lowercase().as_str() {
+        "nb" => "no".to_string(),
+        "fil" => "tl".to_string(),
+        "jv" => "jw".to_string(),
+        "iw" => "he".to_string(),
+        c => c.to_string(),
+    };
+    WHISPER_LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(c, _)| *c)
+}
+
+/// The code for a language as a Whisper server reports it (a name or a code).
+fn language_code(reported: &str) -> Option<&'static str> {
+    let r = reported.trim();
+    WHISPER_LANGUAGES
+        .iter()
+        .find(|(code, name)| r.eq_ignore_ascii_case(code) || r.eq_ignore_ascii_case(name))
+        .map(|(code, _)| *code)
 }
 
 /// 16 kHz mono 16-bit FLAC. None if the encoder fails (WAV is sent instead).
@@ -548,6 +782,41 @@ mod tests {
         assert_eq!(g.model_for(Some("en")), "whisper-large-v3-turbo");
         let pinned = CloudEngine::new(provider("groq").unwrap(), "", "distil", "k").unwrap();
         assert_eq!(pinned.model_for(Some("hi")), "distil");
+    }
+
+    #[test]
+    fn reads_what_whisper_heard() {
+        let body = serde_json::json!({
+            "text": " Done.",
+            "language": "English",
+            "segments": [
+                {"start": 0.0, "end": 1.0, "avg_logprob": -0.2},
+                {"start": 1.0, "end": 4.0, "avg_logprob": -0.6},
+            ],
+        });
+        let h = heard(&body);
+        assert_eq!(h.text, " Done.");
+        assert_eq!(h.language.as_deref(), Some("english"));
+        assert!((h.confidence.unwrap() - -0.5).abs() < 1e-9);
+        let plain = heard(&serde_json::json!({"text": "hi"}));
+        assert!(plain.language.is_none() && plain.confidence.is_none());
+
+        assert_eq!(language_code("russian"), Some("ru"));
+        assert_eq!(language_code("Hindi"), Some("hi"));
+        assert_eq!(language_code("en"), Some("en"));
+        assert_eq!(language_code("klingon"), None);
+    }
+
+    #[test]
+    fn checks_only_short_whisper_clips() {
+        let mut g = CloudEngine::new(provider("groq").unwrap(), "", "", "k").unwrap();
+        assert!(!g.checks_language(16_000), "no languages known");
+        g.set_spoken(&["en".into(), "hi".into()]);
+        assert!(g.checks_language(16_000 * 2));
+        assert!(!g.checks_language(16_000 * 20));
+        let mut d = CloudEngine::new(provider("deepgram").unwrap(), "", "", "k").unwrap();
+        d.set_spoken(&["en".into()]);
+        assert!(!d.checks_language(16_000));
     }
 
     #[test]

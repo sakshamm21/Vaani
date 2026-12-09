@@ -193,8 +193,94 @@ fn common(word: &str) -> Option<&'static str> {
     })
 }
 
+/// English words people say inside Hindi sentences, which speech models then write in
+/// Devanagari. Spelled letter by letter they come out wrong ("ophis", "miting"). Words that
+/// are also Hindi words (सर, लेट, मेल) are left out.
+fn english(word: &str) -> Option<&'static str> {
+    // Speech models write the nukta letters either way (फ़/फ, ज़/ज).
+    let plain: String = word.chars().filter(|c| *c != '\u{93c}').collect();
+    let w = plain.replace('\u{95e}', "फ").replace('\u{95b}', "ज");
+    Some(match w.as_str() {
+        "ऑफिस" | "आफिस" => "office",
+        "मीटिंग" => "meeting",
+        "प्लीज" => "please",
+        "रिपोर्ट" => "report",
+        "कॉल" => "call",
+        "फोन" => "phone",
+        "मैसेज" => "message",
+        "टाइम" => "time",
+        "सॉरी" | "सारी" => "sorry",
+        "थैंक्स" => "thanks",
+        "थैंक" => "thank",
+        "यू" => "you",
+        "ओके" | "ओक" => "okay",
+        "डन" => "done",
+        "प्रॉब्लम" | "प्रोब्लम" => "problem",
+        "एक्चुअली" => "actually",
+        "बेसिकली" => "basically",
+        "टीम" => "team",
+        "प्रोजेक्ट" => "project",
+        "डेडलाइन" => "deadline",
+        "ईमेल" => "email",
+        "सेंड" => "send",
+        "चेक" => "check",
+        "अपडेट" => "update",
+        "वर्क" => "work",
+        "लैपटॉप" => "laptop",
+        "मोबाइल" => "mobile",
+        "नंबर" => "number",
+        "कंप्यूटर" => "computer",
+        "इंटरनेट" => "internet",
+        "वीडियो" => "video",
+        "ऑनलाइन" => "online",
+        "क्लाइंट" => "client",
+        "बॉस" => "boss",
+        "मैडम" => "madam",
+        "हेलो" | "हैलो" => "hello",
+        "बाय" => "bye",
+        "मॉर्निंग" => "morning",
+        "नाइट" => "night",
+        "वीकेंड" => "weekend",
+        "प्लान" => "plan",
+        "ऑर्डर" => "order",
+        "पेमेंट" => "payment",
+        "लिंक" => "link",
+        "ऐप" => "app",
+        "फाइल" => "file",
+        "कोड" => "code",
+        "बग" => "bug",
+        "फिक्स" => "fix",
+        "टेस्ट" => "test",
+        "रेडी" => "ready",
+        "स्टार्ट" => "start",
+        "लंच" => "lunch",
+        "डिनर" => "dinner",
+        "कॉफी" => "coffee",
+        "सिस्टम" => "system",
+        "डेटा" | "डाटा" => "data",
+        "शेयर" => "share",
+        "ग्रुप" => "group",
+        "चैट" => "chat",
+        "स्क्रीन" => "screen",
+        "सेटिंग" => "setting",
+        "सेटिंग्स" => "settings",
+        "कॉलेज" => "college",
+        "क्लास" => "class",
+        "एग्जाम" => "exam",
+        "बिजी" => "busy",
+        "फ्री" => "free",
+        "सीरियसली" => "seriously",
+        "ऑलरेडी" => "already",
+        "एक्सप्लेन" => "explain",
+        "डिस्कस" => "discuss",
+        "कन्फर्म" => "confirm",
+        "मैनेज" => "manage",
+        _ => return None,
+    })
+}
+
 fn romanize_word(word: &str) -> String {
-    if let Some(w) = common(word) {
+    if let Some(w) = common(word).or_else(|| english(word)) {
         return w.to_string();
     }
     let ls = letters(word);
@@ -302,6 +388,8 @@ mod tests {
             ("पानी", "paani"),
             ("क्यों नहीं", "kyun nahi"),
             ("मुझे कुछ चाहिए", "mujhe kuch chahiye"),
+            ("कल ऑफिस में मीटिंग है", "kal office mein meeting hai"),
+            ("प्लीज़ मुझे कॉल करना", "please mujhe call karna"),
         ] {
             assert_eq!(romanize(hi), en, "{hi}");
         }

@@ -1,8 +1,9 @@
 //! The GTK side of the app: runs on the main thread. Other threads ask it to do things
 //! (open settings, quit) through [`request_settings`] and [`request_quit`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -17,6 +18,35 @@ pub enum UiCmd {
 }
 
 static UI_TX: OnceLock<Sender<UiCmd>> = OnceLock::new();
+/// Set once the GTK main loop runs.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The UI state, on the GTK thread, for [`wake`].
+    static CTX: RefCell<Option<Rc<Ctx>>> = const { RefCell::new(None) };
+    /// The timer chain that is current (see [`schedule`]), and whether it ticks slowly.
+    static CHAIN: Cell<(u64, bool)> = const { Cell::new((0, false)) };
+}
+
+/// Redraw the pill now, from any thread: the dictation state just changed. Without this
+/// the pill would wait for the next idle tick (up to 100 ms) to appear.
+pub fn wake() {
+    if !RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    glib::MainContext::default().invoke(|| {
+        let Some(ctx) = CTX.with(|c| c.borrow().clone()) else {
+            return;
+        };
+        ctx.overlay.tick();
+        // Animate at full rate from now on, instead of after the slow tick due next.
+        let (generation, slow) = CHAIN.with(Cell::get);
+        if slow {
+            CHAIN.with(|c| c.set((generation + 1, false)));
+            schedule(ctx, FAST);
+        }
+    });
+}
 
 pub fn request_settings() {
     if let Some(tx) = UI_TX.get() {
@@ -70,8 +100,12 @@ pub fn run(shared: Arc<Shared>, ctrl: Sender<Input>, rx: Receiver<UiCmd>, show_s
         rx,
         main_loop: main_loop.clone(),
     });
+    CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    RUNNING.store(true, Ordering::Relaxed);
     schedule(ctx, FAST);
     main_loop.run();
+    RUNNING.store(false, Ordering::Relaxed);
+    CTX.with(|c| c.borrow_mut().take());
 }
 
 fn open_settings(
@@ -101,10 +135,16 @@ struct Ctx {
 }
 
 /// One timer at a time, re-armed with a delay that depends on whether anything is on
-/// screen. Idle, Vaani wakes 10 times a second and does almost nothing.
+/// screen. Idle, Vaani wakes 10 times a second and does almost nothing. [`wake`] can start
+/// a new chain; the one it replaces stops at its next tick.
 fn schedule(ctx: Rc<Ctx>, delay: Duration) {
+    let generation = CHAIN.with(|c| c.get().0);
     glib::timeout_add_local_once(delay, move || {
+        if CHAIN.with(|c| c.get().0) != generation {
+            return;
+        }
         if let Some(next) = step(&ctx) {
+            CHAIN.with(|c| c.set((generation, next == IDLE)));
             schedule(ctx, next);
         }
     });

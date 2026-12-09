@@ -170,7 +170,8 @@ pub(crate) fn split_pieces(audio: &[f32], max: usize) -> Vec<&[f32]> {
 /// The longest piece the engine should get at once.
 pub(crate) fn piece_limit(config: &Config) -> usize {
     if config.engine.kind == EngineKind::Cloud {
-        return PIECE_FORCE;
+        return vaani_stt::cloud::piece_limit(&config.engine.cloud_provider)
+            .map_or(PIECE_FORCE, |l| l.min(PIECE_FORCE));
     }
     match vaani_models::find(&config.engine.local_model).map(|m| m.kind) {
         Some(vaani_models::ModelKind::Whisper | vaani_models::ModelKind::Moonshine) => PIECE_SHORT,
@@ -261,6 +262,8 @@ pub struct Shared {
     pub hands_free: AtomicBool,
     /// Last finished dictation, for the overlay's brief "done" flash.
     pub last_text: Mutex<Option<(Instant, String)>>,
+    /// When a dictation last ended with nothing to type, for the overlay's brief notice.
+    pub missed: Mutex<Option<Instant>>,
     /// Live preview of the words being spoken (empty when there is none).
     pub preview: Mutex<String>,
     pub config: Mutex<Config>,
@@ -322,6 +325,7 @@ pub fn new_shared(config: &Config) -> Arc<Shared> {
         recording_since: Mutex::new(None),
         hands_free: AtomicBool::new(false),
         last_text: Mutex::new(None),
+        missed: Mutex::new(None),
         preview: Mutex::new(String::new()),
         config: Mutex::new(config.clone()),
     })
@@ -539,8 +543,17 @@ impl Controller {
     }
 
     fn set_state(&self) {
-        if let Ok(mut s) = self.shared.state.lock() {
-            *s = self.machine.state();
+        let now = self.machine.state();
+        vaani_hotkey::set_recording(now == State::Recording);
+        let changed = self.shared.state.lock().map(|mut s| {
+            let changed = *s != now;
+            *s = now;
+            changed
+        });
+        // The pill appears and changes the moment the state does, not on the UI's next
+        // idle tick.
+        if changed.unwrap_or(false) {
+            crate::ui::wake();
         }
     }
 
@@ -617,11 +630,13 @@ impl Controller {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let engine = self.engine.clone();
         let language = self.config.general.language.clone();
+        let spoken = crate::locale::spoken(&self.config);
         let _ = thread::Builder::new().name("early".into()).spawn(move || {
             let r = match engine.lock() {
                 Ok(mut slot) => match slot.as_mut() {
                     Some(e) => {
                         e.set_vocabulary(&vocabulary);
+                        e.set_spoken(&spoken);
                         e.set_context(&context);
                         e.transcribe(&piece, &language)
                             .map(|t| t.text)
@@ -900,27 +915,41 @@ impl Controller {
         let effect = self.machine.handle(cmd);
         match effect {
             Effect::None => {}
-            Effect::StartCapture => match self.open_mic() {
-                Ok(r) => {
-                    self.recording = Some(r);
-                    self.last_voice = None;
-                    self.noise_floor_db = 0.0;
-                    self.reset_preview();
-                    self.warm_engine();
-                    if self.config.audio.pause_media {
-                        crate::media::pause();
-                    }
-                    if let Ok(mut t) = self.shared.recording_since.lock() {
-                        *t = Some(Instant::now());
-                    }
-                    crate::sounds::play(&self.config, crate::sounds::Cue::Start);
+            Effect::StartCapture => {
+                // Show the pill now: opening the mic can take a moment (Bluetooth headsets,
+                // some Windows audio drivers).
+                self.set_state();
+                let opening = Instant::now();
+                let opened = self.open_mic();
+                let ms = opening.elapsed().as_millis() as u64;
+                if ms > 250 {
+                    tracing::warn!(ms, "the microphone was slow to open");
+                } else {
+                    tracing::debug!(ms, "microphone open");
                 }
-                Err(e) => {
-                    tracing::error!("{e}");
-                    crate::notify::send("Microphone problem", &e.to_string());
-                    self.machine.handle(Command::Cancel);
+                match opened {
+                    Ok(r) => {
+                        self.recording = Some(r);
+                        self.last_voice = None;
+                        self.noise_floor_db = 0.0;
+                        self.reset_preview();
+                        self.warm_engine();
+                        warm_ai(&self.config);
+                        if self.config.audio.pause_media {
+                            crate::media::pause();
+                        }
+                        if let Ok(mut t) = self.shared.recording_since.lock() {
+                            *t = Some(Instant::now());
+                        }
+                        crate::sounds::play(&self.config, crate::sounds::Cue::Start);
+                    }
+                    Err(e) => {
+                        tracing::error!("{e}");
+                        crate::notify::send("Microphone problem", &e.to_string());
+                        self.machine.handle(Command::Cancel);
+                    }
                 }
-            },
+            }
             Effect::StopCaptureAndProcess => {
                 self.clear_recording_flags();
                 crate::media::resume();
@@ -1065,6 +1094,93 @@ impl Controller {
             }
         }
     }
+}
+
+/// Whether Hindi is to be written in Latin letters (Hinglish, or Hindi with Latin script).
+fn latin_hindi(config: &Config) -> bool {
+    config.general.hindi_script == "latin" || is_hinglish(&config.general.language)
+}
+
+/// The AI provider (and its key) that may respell Hindi from Devanagari as Hinglish: the
+/// AI clean-up provider when clean-up is on, or, with clean-up off, only when that provider
+/// already gets the audio (the same cloud service does the speech recognition), so no text
+/// goes anywhere new. None keeps the letter-by-letter spelling.
+fn hinglish_ai(config: &Config) -> Option<(&'static vaani_llm::Provider, String)> {
+    if !latin_hindi(config) {
+        return None;
+    }
+    let c = &config.cleanup;
+    let provider = vaani_llm::provider(&c.ai_provider)?;
+    if config.privacy.local_only && !provider.local {
+        return None;
+    }
+    let same_service = config.engine.kind == EngineKind::Cloud
+        && !provider.key_id.is_empty()
+        && provider.key_id == config.engine.cloud_provider;
+    if !c.ai_enabled && !same_service {
+        return None;
+    }
+    if provider.key_id.is_empty() {
+        return Some((provider, String::new()));
+    }
+    vaani_store::secrets::get_key(provider.key_id).map(|k| (provider, k))
+}
+
+/// Open the AI provider's connection while the user speaks, when the dictation will need it
+/// (clean-up on, or Hinglish spelling).
+fn warm_ai(config: &Config) {
+    let c = &config.cleanup;
+    let wanted = c.ai_enabled || latin_hindi(config);
+    if !wanted {
+        return;
+    }
+    let base = c.ai_base_url.clone();
+    let config = config.clone();
+    let _ = thread::Builder::new()
+        .name("warm-ai".into())
+        .spawn(move || {
+            let found = hinglish_ai(&config).or_else(|| {
+                let c = &config.cleanup;
+                let p = vaani_llm::provider(&c.ai_provider)?;
+                if !c.ai_enabled || (config.privacy.local_only && !p.local) {
+                    return None;
+                }
+                if p.key_id.is_empty() {
+                    return Some((p, String::new()));
+                }
+                vaani_store::secrets::get_key(p.key_id).map(|k| (p, k))
+            });
+            if let Some((provider, key)) = found {
+                vaani_llm::warm(provider, &base, &key);
+            }
+        });
+}
+
+/// A program name as people know it, for notifications ("msedge" is Edge).
+fn app_name(app: &str) -> String {
+    let known = [
+        ("msedge", "Edge"),
+        ("chrome", "Chrome"),
+        ("firefox", "Firefox"),
+        ("brave", "Brave"),
+        ("winword", "Word"),
+        ("excel", "Excel"),
+        ("powerpnt", "PowerPoint"),
+        ("outlook", "Outlook"),
+        ("windowsterminal", "Windows Terminal"),
+        ("taskmgr", "Task Manager"),
+        ("code", "VS Code"),
+    ];
+    if app.is_empty() {
+        return "this window".into();
+    }
+    if let Some((_, name)) = known.iter().find(|(k, _)| *k == app) {
+        return (*name).to_string();
+    }
+    let mut c = app.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// The Dictionary's words, as hints for engines that take them.
@@ -1278,6 +1394,51 @@ impl Job {
         }
     }
 
+    /// Respell Devanagari as Hinglish with the AI provider (see [`hinglish_ai`]). None keeps
+    /// the text for the letter-by-letter rules.
+    fn hinglish_spelling(&self, text: &str) -> Option<String> {
+        let (provider, key) = hinglish_ai(&self.config)?;
+        let c = &self.config.cleanup;
+        let model = vaani_llm::hinglish_model(provider, &c.ai_model);
+        let dictionary: Vec<String> = self
+            .config
+            .dictionary
+            .replacements
+            .iter()
+            .map(|r| r.to.clone())
+            .collect();
+        let req = vaani_llm::Request {
+            provider,
+            base_url: &c.ai_base_url,
+            model: &model,
+            api_key: &key,
+            prompt: "",
+            style: vaani_llm::Style::Clean,
+            extra: "",
+            dictionary: &dictionary,
+            timeout: Duration::from_millis(c.ai_timeout_ms.clamp(300, 10_000)),
+        };
+        let t = Instant::now();
+        let trailing = text.len() - text.trim_end_matches(' ').len();
+        match vaani_llm::hinglish(text, &req) {
+            Ok(out) => {
+                tracing::info!(
+                    took_ms = t.elapsed().as_millis() as u64,
+                    %model,
+                    "Hinglish spelling applied"
+                );
+                Some(format!("{out}{}", " ".repeat(trailing)))
+            }
+            Err(e) => {
+                tracing::info!(
+                    took_ms = t.elapsed().as_millis() as u64,
+                    "Hinglish spelling skipped: {e}"
+                );
+                None
+            }
+        }
+    }
+
     /// `{date}`, `{time}` and `{clipboard}` in snippets.
     fn fill_variables(&self, text: &str) -> String {
         let now = chrono::Local::now();
@@ -1401,6 +1562,7 @@ impl Job {
                 return;
             };
             engine.set_vocabulary(&self.vocabulary());
+            engine.set_spoken(&crate::locale::spoken(&self.config));
             let mut context = self.context(&done);
             let language = &self.config.general.language;
             // Whisper and Moonshine get the audio in pieces they can read whole.
@@ -1453,6 +1615,16 @@ impl Job {
         self.finish(raw, engine_name, audio_ms, voiced, released);
     }
 
+    /// A dictation that ends with nothing to type: say so on the pill, so a word that wasn't
+    /// heard doesn't look like a dictation that went missing.
+    fn missed(&self, why: &str) {
+        tracing::info!("nothing to type: {why}");
+        if let Ok(mut m) = self.shared.missed.lock() {
+            *m = Some(Instant::now());
+        }
+        crate::ui::wake();
+    }
+
     /// Everything after transcription: commands, clean-up, history and typing.
     fn finish(
         &self,
@@ -1464,7 +1636,7 @@ impl Job {
     ) {
         // "Yeah." or "You" from a breath or a short noise, not from someone speaking.
         if voiced_ms < PHANTOM_VOICED_MS && vaani_text::is_phantom(&raw) {
-            tracing::debug!(voiced_ms, "short noise read as a word; ignored");
+            self.missed(&format!("only {voiced_ms} ms of speech, read as {raw:?}"));
             return;
         }
         // "Scratch that": remove the previous dictation instead of typing anything.
@@ -1506,7 +1678,7 @@ impl Job {
                 .collect(),
         };
         let Some(mut text) = vaani_text::clean(&raw, &rules) else {
-            tracing::debug!("nothing to insert");
+            self.missed(&format!("the engine heard {raw:?}"));
             return;
         };
         if self.command {
@@ -1518,13 +1690,24 @@ impl Job {
             .snippets
             .iter()
             .any(|(_, body)| text.trim_end() == body.trim_end());
+        // Hindi in Latin letters: a language model spells it the way people type, with English
+        // words as English ("meeting", not "miting"); the letter rules below are the fallback.
+        if !snippet && vaani_text::hindi::has_devanagari(&text) {
+            if let Some(spelled) = self.hinglish_spelling(&text) {
+                text = spelled;
+            }
+        }
+        // Before the clean-up too: its guardrails compare words, and Latin words never match
+        // Devanagari ones.
+        if latin_hindi(&self.config) {
+            text = vaani_text::hindi::romanize(&text);
+        }
         if !snippet {
             if let Some(polished) = self.ai_cleanup(&text, &app) {
                 text = polished;
             }
         }
-        if self.config.general.hindi_script == "latin" || is_hinglish(&self.config.general.language)
-        {
+        if latin_hindi(&self.config) {
             text = vaani_text::hindi::romanize(&text);
         }
         // The AI pass and the Latin spelling can bring a full stop back.
@@ -1601,15 +1784,29 @@ impl Job {
                 done("pasted", &app);
             }
             Ok(Outcome::LeftOnClipboard { app }) => {
-                let where_ = if app.is_empty() {
-                    "this window".to_string()
-                } else {
-                    app
-                };
                 crate::notify::send(
                     "Press Ctrl+V to paste",
                     &format!(
-                        "Vaani couldn't paste into {where_}, so the text is on your clipboard."
+                        "Vaani couldn't paste into {}, so the text is on your clipboard.",
+                        app_name(&app)
+                    ),
+                );
+            }
+            Ok(Outcome::Elevated { app }) => {
+                crate::notify::send(
+                    "Press Ctrl+V to paste",
+                    &format!(
+                        "{} is running as administrator, and Windows doesn't let other apps type into it. Your words are on the clipboard.",
+                        app_name(&app)
+                    ),
+                );
+            }
+            Ok(Outcome::NoTextField { app }) => {
+                crate::notify::send(
+                    "Press Ctrl+V to paste",
+                    &format!(
+                        "No text box was selected in {}, so your words are on the clipboard.",
+                        app_name(&app)
                     ),
                 );
             }

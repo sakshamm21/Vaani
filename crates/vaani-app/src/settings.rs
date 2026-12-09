@@ -44,6 +44,22 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("ur", "Urdu"),
 ];
 
+fn language_dropdown() -> gtk4::DropDown {
+    let names: Vec<&str> = LANGUAGES.iter().map(|(_, n)| *n).collect();
+    gtk4::DropDown::from_strings(&names)
+}
+
+fn language_index(code: &str) -> u32 {
+    LANGUAGES.iter().position(|(c, _)| *c == code).unwrap_or(0) as u32
+}
+
+fn language_code(index: u32) -> &'static str {
+    LANGUAGES
+        .get(index as usize)
+        .map(|(c, _)| *c)
+        .unwrap_or("auto")
+}
+
 #[derive(Default)]
 struct Download {
     done: u64,
@@ -84,6 +100,8 @@ struct Inner {
     capturing: RefCell<Option<std::sync::mpsc::Receiver<Option<String>>>>,
     capture_button: gtk4::Button,
     theme_drop: gtk4::DropDown,
+    /// The spoken language (Speech page); the welcome page's own picker keeps it in step.
+    lang_drop: gtk4::DropDown,
     theme_btn: gtk4::Button,
     about_logo: gtk4::Image,
     // History
@@ -281,6 +299,7 @@ impl Settings {
             capturing: RefCell::new(None),
             capture_button: gtk4::Button::with_label("Change…"),
             theme_drop: gtk4::DropDown::from_strings(&["Match my desktop", "Light", "Dark"]),
+            lang_drop: language_dropdown(),
             theme_btn: gtk4::Button::new(),
             about_logo: gtk4::Image::from_icon_name(crate::keys::app_icon()),
             history_list: gtk4::ListBox::new(),
@@ -1196,7 +1215,27 @@ fn build_setup(inner: &Rc<Inner>) -> Setup {
             s.inner.stack.set_visible_child_name("cloud");
         });
     }
-    content.append(&card(&[engine_row]));
+    // Asked up front: automatic detection often mistakes short Hinglish phrases for Urdu or
+    // English, and English-only models can't hear Hindi at all.
+    let lang = language_dropdown();
+    lang.set_selected(language_index(&cfg.general.language));
+    {
+        let weak = Rc::downgrade(inner);
+        lang.connect_selected_notify(move |d| {
+            let Some(inner) = weak.upgrade() else { return };
+            let code = language_code(d.selected());
+            if config(&inner.shared).general.language != code {
+                update_config(&inner.shared, |c| c.general.language = code.to_string());
+            }
+            inner.lang_drop.set_selected(d.selected());
+        });
+    }
+    let lang_row = row(
+        "Language you speak",
+        "Pick Hinglish if you mix Hindi and English. Hindi needs a cloud engine or a Whisper model.",
+        &lang,
+    );
+    content.append(&card(&[engine_row, lang_row]));
     content.append(&cloud);
 
     group(&content, "Checks");
@@ -1663,22 +1702,15 @@ fn build_speech(inner: &Rc<Inner>) -> gtk4::ScrolledWindow {
             });
         })
     };
-    let langs: Vec<&str> = LANGUAGES.iter().map(|(_, n)| *n).collect();
-    let lang = gtk4::DropDown::from_strings(&langs);
-    lang.set_selected(
-        LANGUAGES
-            .iter()
-            .position(|(c, _)| *c == cfg.general.language)
-            .unwrap_or(0) as u32,
-    );
+    let lang = inner.lang_drop.clone();
+    lang.set_selected(language_index(&cfg.general.language));
     {
         let shared = shared.clone();
         lang.connect_selected_notify(move |d| {
-            let code = LANGUAGES
-                .get(d.selected() as usize)
-                .map(|(c, _)| *c)
-                .unwrap_or("auto");
-            update_config(&shared, |c| c.general.language = code.to_string());
+            let code = language_code(d.selected());
+            if config(&shared).general.language != code {
+                update_config(&shared, |c| c.general.language = code.to_string());
+            }
         });
     }
     let script = gtk4::DropDown::from_strings(&["देवनागरी (Devanagari)", "Latin (aap kaise ho)"]);
@@ -2536,6 +2568,9 @@ fn build_about(inner: &Rc<Inner>) -> gtk4::ScrolledWindow {
         move |_: &gtk4::Button| {
             if let Some(p) = &path {
                 let _ = std::fs::create_dir_all(p);
+                // The Store package keeps its files elsewhere; File Explorer needs that place.
+                #[cfg(windows)]
+                let p = &crate::packaged::real_path(p);
                 let uri = gtk4::gio::File::for_path(p).uri();
                 // Don't pass on the XWayland backend and the software rendering Vaani may run
                 // its own UI with.

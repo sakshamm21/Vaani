@@ -140,7 +140,18 @@ impl Recorder {
                 }
             }
         };
-        let err = |e| tracing::warn!("microphone stream error: {e}");
+        let opened = Instant::now();
+        let err = move |e: cpal::Error| {
+            // Windows flags a gap in the first packets after the stream starts, before any
+            // speech is captured; only a gap later on can cost words.
+            if e.kind() == cpal::ErrorKind::Xrun
+                && opened.elapsed() < std::time::Duration::from_millis(500)
+            {
+                tracing::debug!("microphone: gap as the stream started");
+            } else {
+                tracing::warn!("microphone stream error: {e}");
+            }
+        };
         let sc: cpal::StreamConfig = config.into();
         let open = |e: cpal::Error| AudioError::Open(e.to_string());
         let stream = match config.sample_format() {

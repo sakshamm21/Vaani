@@ -92,7 +92,7 @@
 
 ### Windows
 
-Download `vaani-0.5.4-windows-x64-setup.exe` from the
+Download `vaani-0.5.5-windows-x64-setup.exe` from the
 [latest release](https://github.com/sakshamm21/Vaani/releases/latest) and run it. It installs
 for your user only, so it needs no administrator rights, and adds Vaani to the Start menu.
 
@@ -105,7 +105,7 @@ single key or keys pressed together. To uninstall, use
 **Settings → Apps → Installed apps → Vaani**; it asks whether to keep your settings, history
 and models.
 
-For a portable copy, unpack `vaani-0.5.4-windows-x64-portable.zip` anywhere and run
+For a portable copy, unpack `vaani-0.5.5-windows-x64-portable.zip` anywhere and run
 `bin\vaani.exe`.
 
 ### Linux packages
@@ -114,9 +114,9 @@ Download the package for your distribution from the
 [latest release](https://github.com/sakshamm21/Vaani/releases/latest) and install it:
 
 ```sh
-sudo apt install ./vaani_0.5.4_amd64.deb                                 # Debian, Ubuntu, Mint, Pop!_OS
-sudo dnf install ./vaani-0.5.4-1.x86_64.rpm                              # Fedora
-sudo zypper install --allow-unsigned-rpm ./vaani-0.5.4-1.x86_64.rpm      # openSUSE
+sudo apt install ./vaani_0.5.5_amd64.deb                                 # Debian, Ubuntu, Mint, Pop!_OS
+sudo dnf install ./vaani-0.5.5-1.x86_64.rpm                              # Fedora
+sudo zypper install --allow-unsigned-rpm ./vaani-0.5.5-1.x86_64.rpm      # openSUSE
 ```
 
 On Arch, build the `vaani-bin` package from the release's `PKGBUILD`:
@@ -134,7 +134,7 @@ The packages set everything up, Wayland included: nothing to add to a group, no 
 setting to change, no need to log out or restart. On GNOME and KDE Plasma the desktop asks
 once to confirm Vaani's shortcut.
 
-Other distributions can use `vaani-0.5.4-x86_64-linux.tar.gz`: unpack it and run
+Other distributions can use `vaani-0.5.5-x86_64-linux.tar.gz`: unpack it and run
 `./install.sh` to install under `~/.local` (it needs GTK 4 and ALSA). `SHA256SUMS` lists the
 checksum of every file.
 
@@ -327,7 +327,7 @@ model is a data change.
 | Deepgram | `nova-3` | |
 | ElevenLabs | `scribe_v1` | |
 | AssemblyAI | `universal` | Upload, then transcribe; slower |
-| Sarvam | `saarika:v2.5` | Hindi and other Indian languages |
+| Sarvam | `saaras:v4` | Hindi, Hinglish and other Indian languages |
 | OpenAI-compatible | set by you | Any `/v1/audio/transcriptions` server, such as a local faster-whisper |
 
 Add a key on the **Cloud** page. Keys are stored through the Secret Service API (GNOME Keyring,
@@ -360,6 +360,11 @@ flowchart LR
   Google Gemini, Ollama (local) or any OpenAI-compatible server. Replies that answer instead
   of transcribe, or that change too many words, are discarded; a 2.5 s limit keeps it from
   slowing you down.
+- **Hinglish:** with the language set to Hinglish (or the Hindi script set to Latin), Hindi
+  words come out in chat spelling ("kal office mein meeting hai") and English words stay
+  English. A language model does the respelling when AI clean-up is on, or when the cloud
+  engine's service also offers one (Groq); otherwise a built-in transliterator does it.
+  Sarvam returns Latin text directly.
 - **Command mode:** select text, hold the command key and say "make this more formal" or
   "turn this into a list"; the selection is rewritten in place.
 - **Per-app rules:** `[[apps]]` entries in the config file change the style, insertion method
@@ -457,6 +462,7 @@ text-insertion status; include it in bug reports.
 | Nothing happens on the key | Check `vaani status`. Another app may use the key; pick another under **General**. On Wayland, see [Platform support](#platform-support). |
 | Text not inserted in one app | It is on the clipboard and in History; press Ctrl+V. Please open an issue naming the app, with `vaani doctor` output. |
 | Poor or empty transcription | Pick the right microphone under **General**; lower the input volume if it clips; for other languages, use Whisper with the language set. |
+| Short phrases come out in another language | With the language on **Auto**, Whisper guesses it from the audio. Vaani checks a guess on clips under 8 s against English and the languages your system is set up for (display language, region, keyboards, and Hindi when the Hindi script is Latin), and transcribes again in those. For a language Vaani doesn't infer, pick it under **Speech Model**. |
 | First dictation is slow | The model takes 3 to 6 s to load at start; dictations made meanwhile wait for it. |
 | No tray icon | The desktop needs a StatusNotifierItem host; on GNOME, the AppIndicator extension. On Windows, look under the taskbar's **^** overflow arrow. Use `vaani settings` meanwhile. |
 

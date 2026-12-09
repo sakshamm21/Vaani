@@ -107,6 +107,10 @@ for ($i = 0; $i -lt 90; $i++) {
 }
 Write-Host $s
 if (-not $ready) { Fail "Vaani did not get ready: $s" }
+# The report checks the running app through its pipe.
+$d = Vaani doctor
+if ($LASTEXITCODE -ne 0) { Fail "vaani doctor failed while Vaani runs" }
+if ($d -notmatch "(?i)running") { Fail "vaani doctor did not report the running app" }
 if (-not (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name Vaani -ErrorAction SilentlyContinue)) { Fail "no start-at-sign-in entry" }
 # The speech worker is vaani.exe started in worker mode: no second program to allow.
 if (Test-Path "$App\bin\vaani-worker.exe") { Fail "a separate vaani-worker.exe was installed" }
